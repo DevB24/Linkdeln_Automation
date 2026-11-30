@@ -1,0 +1,4 @@
+Name,Profile URL,Designation,Company,Location,Experience (years),Skills,Summary,Education
+Asha Kumar,https://www.linkedin.com/in/asha-kumar-example/,Senior ML Engineer,Acme Analytics,"Ahmedabad, Gujarat",6.5,"Python, PyTorch, LangChain, RAG, AWS, Docker",Built production RAG systems and fine-tuned LLMs for customer support.,B.Tech Computer Science
+Ravi Mehta,https://www.linkedin.com/in/ravi-mehta-example/,Data Scientist,Insight Labs,"Pune, Maharashtra",4,"Python, Pandas, Scikit-Learn, SQL, Tableau",Forecasting and churn models for retail clients.,M.Sc Statistics
+Neha Shah,,AI Engineer,Nirma Labs,"Gandhinagar, Gujarat",5 yrs 6 mos,"Python, TensorFlow, NLP, GCP, Kubernetes, MLOps",Open to work. Deployed NLP models on GCP with Kubeflow pipelines.,M.Tech Artificial Intelligence
