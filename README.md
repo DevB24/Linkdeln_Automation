@@ -1,8 +1,5 @@
-# LinkedIn Scraper
+# LinkedIn Automation
 
-This is a modified snapshot of [joeyism/linkedin_scraper](https://github.com/joeyism/linkedin_scraper)
-at `b1cdc1c`, with changes by DevB24 as of 2026-11-30. The original [license file](./LICENSE)
-and upstream attribution are retained.
 
 [![PyPI version](https://badge.fury.io/py/linkedin-scraper.svg)](https://badge.fury.io/py/linkedin-scraper)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
