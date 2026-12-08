@@ -43,10 +43,7 @@ async def main():
 asyncio.run(main())
 ```
 
-**If you need the old Selenium-based version:**
-```bash
-pip install linkedin-scraper==2.11.2
-```
+
 ## Quick Testing
 
 To test that this works, you can clone this repo, install dependencies with
