@@ -56,6 +56,13 @@ Reserve = Callable[[], bool]
 
 
 @dataclass
+class Question:
+    """A required form question nothing could answer, with the choices the form offered (none for typed boxes)."""
+    label: str
+    options: List[str] = field(default_factory=list)
+
+
+@dataclass
 class Applicant:
     phone: str = ''
     email: str = ''
@@ -64,6 +71,7 @@ class Applicant:
     profile: Optional[ResumeProfile] = None
     facts: Optional[Facts] = None
     claims: List[str] = field(default_factory=list)  # answers taken from the resume during the current job
+    missing: List[Question] = field(default_factory=list)  # questions left for you during the current job
 
 
 @dataclass
@@ -72,6 +80,7 @@ class ApplyResult:
     detail: str = ''
     unanswered: List[str] = field(default_factory=list)
     claims: List[str] = field(default_factory=list)
+    questions: List[Question] = field(default_factory=list)  # the unanswered questions you can answer later
 
 
 def _normalize(text: str) -> str:
@@ -367,11 +376,18 @@ def fits(answer: str, options: List[str]) -> bool:
 
 def _unanswered(label: str, applicant: Applicant, options: List[str]) -> str:
     """Name an unanswered question, saying so when a saved answer was passed over because it cannot be used."""
+    _note_missing(applicant, label, options)
     saved = match_answer(label, applicant.answers)
     if saved is None:
         return label
     shown = ', '.join(option for option in options if option)
     return f"{label} (saved answer '{saved}' was not used" + (f"; the options are: {shown})" if shown else ')')
+
+
+def _note_missing(applicant: Applicant, label: str, options: List[str]) -> None:
+    label = label.strip()
+    if label and all(question.label != label for question in applicant.missing):
+        applicant.missing.append(Question(label, _real_options(options)))
 
 
 def _claim(applicant: Applicant, source: str, label: str, answer: str) -> None:
@@ -419,6 +435,8 @@ async def _fill_control(container: Locator, applicant: Applicant, snap: dict,
         unmet = required and not control['checked']
         answer = match_answer(label, applicant.answers)
         if answer is None:
+            if unmet:
+                _note_missing(applicant, label, ['Yes', 'No'])
             return 0, ([label] if unmet else [])
         wanted = answer.strip().casefold() in _YES
         if wanted == control['checked']:
@@ -680,12 +698,14 @@ async def apply(page: Page, applicant: Applicant, reserve: Reserve, dry_run: boo
     if container is None:
         return ApplyResult(NEEDS_REVIEW, 'The Easy Apply form did not open.')
     applicant.claims.clear()
+    applicant.missing.clear()
     try:
         result = await _complete(page, container, applicant, reserve, dry_run)
     except Exception:
         await _abandon(page, container)
         raise
     result.claims = list(applicant.claims)
+    result.questions = list(applicant.missing) if result.unanswered else []
     if result.status == APPLIED:
         await _dismiss_confirmation(page)
     elif result.status in (NEEDS_REVIEW, ALREADY_APPLIED, READY):

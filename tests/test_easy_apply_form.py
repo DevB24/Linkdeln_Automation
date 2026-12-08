@@ -186,6 +186,8 @@ async def test_missing_answers_stop_before_submit_and_are_listed(page, resume):
     assert result.unanswered == [
         'Do you have 3+ years of experience in Python?', 'Notice period', 'Current CTC in LPA', 'Location (city)',
     ]
+    assert [question.label for question in result.questions] == result.unanswered
+    assert result.questions[1].options == ['Immediate', '1 month'] and result.questions[2].options == []
     assert await page.evaluate('window.submitted') is None
     assert await page.locator('#dlg').is_hidden()
 

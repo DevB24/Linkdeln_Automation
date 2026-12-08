@@ -4,17 +4,28 @@
     python -m linkedin_scraper.job_search search             # list new matching jobs
     python -m linkedin_scraper.job_search search --dry-run   # fill every form, stop before Submit
     python -m linkedin_scraper.job_search search --apply     # submit, at most 5 applications per run
+    python -m linkedin_scraper.job_search search --apply --resume-mode original  # upload the configured PDF/DOCX
+    python -m linkedin_scraper.job_search search --apply --resume-mode tailored  # generate a PDF for each job
     python -m linkedin_scraper.job_search search --apply --days 3   # only jobs posted in the last 3 days
     python -m linkedin_scraper.job_search search --apply --min-company-members 50 --max-company-members 1000
     python -m linkedin_scraper.job_search tailor 4484922562  # make the resume for one job and show what changed
     python -m linkedin_scraper.job_search status
     python -m linkedin_scraper.job_search report             # Excel review sheet of every job and its status
     python -m linkedin_scraper.job_search report --company-sizes   # also read each company's size (uses your login)
+    python -m linkedin_scraper.job_search answers            # answer the form questions earlier runs could not
+    python -m linkedin_scraper.job_search answers --apply    # ...then apply again to the jobs they held
 
-Before each application your resume is reordered to match the job description, using only what job_data/resume_master.md
-already says (see tailor.py). The copy keeps your resume's own file name and is saved in
-job_data/resumes/<company>/<job id>/. A run never stops to ask anything. A form question that the preferences, facts
-and resume cannot answer leaves that job as "Needs review" and is listed when the run ends.
+Apply and dry-run use the saved "tailor_resume" preference unless you pass --resume-mode. Original uses the PDF/DOCX
+in "resume"; tailored uses job_data/resume_master.md and keeps the existing original-resume fallback.
+With an LLM key in .env (LLM_API_KEY, or AZURE_OPENAI_*) the AI rewords it in the job's terms and adds skills closely
+related to ones your roles and projects already show, every change checked against your resume (see llm_tailor.py;
+--no-llm-tailor turns it off). Otherwise, or if that fails, it is only reordered (see tailor.py). Tailored PDFs keep
+the original resume's file name and are saved in job_data/resumes/<company>/<job id>/.
+A run never stops to ask anything. A form question that the preferences, facts
+and resume cannot answer leaves that job as "Needs review" and is added, as soon as it is seen, to
+job_data/pending_questions.json. When the run ends (in a terminal) you are asked each of those questions; your answers
+are saved under "answers" in the preferences and every held job whose questions are now all answered is applied to
+again, in the same run mode. Later, `answers --apply` (or `--dry-run`) asks the waiting questions and does the same.
 
 Automating LinkedIn breaks its terms of service and can get the account restricted.
 """
@@ -41,12 +52,13 @@ if __package__ in (None, ''):  # run as a file path: make the relative imports b
 from lxml import etree, html as lxml_html
 from playwright.async_api import Error as PlaywrightError, Page
 
-from . import company_size, easy_apply, tailor as tailoring
+from . import company_size, easy_apply, llm_tailor, tailor as tailoring
 from .core.auth import is_logged_in, load_credentials_from_env, login_with_credentials
 from .core.browser import BrowserManager
 from .core.exceptions import AuthenticationError, LinkedInScraperException, RateLimitError
-from .facts import PROMPTS, Facts, derive_facts, parse_fact, validate_facts
+from .facts import PROMPTS, Facts, derive_facts, parse_fact, plausible, validate_facts
 from .resume import ResumeProfile, parse_resume, read_resume_text
+from .sourcing.llm import LLMClient
 
 MAX_APPLICATIONS = 1000
 MAX_JOBS_PER_RUN = 30
@@ -68,7 +80,10 @@ FOUND = 'Found'
 SEARCH, DRY_RUN, APPLY = 'search', 'dry-run', 'apply'
 COUNTED = (easy_apply.APPLIED, easy_apply.UNCERTAIN)
 MASTER_RESUME = 'resume_master.md'  # beside the preferences file
+PENDING_QUESTIONS = 'pending_questions.json'  # beside the preferences file
 TAILORED_RESUMES = 'resumes'  # folder, beside the preferences file
+NEEDS_ANSWER = 'Needs your answer:'  # how easy_apply.apply describes a job held for an unanswered question
+JOB_LINK = re.compile(r'https://www\.linkedin\.com/jobs/view/(\d+)/')
 
 
 @dataclass
@@ -232,6 +247,11 @@ class ApplicationTracker:
             totals[kind] = totals.get(kind, 0) + 1
         return totals
 
+    def waiting_for_answers(self) -> List[Tuple[str, str]]:
+        """(url, title) of every job held only because a form question had no answer."""
+        return [(url, title) for url, title, status, detail, _updated in self.entries()
+                if self._kind(status) == easy_apply.NEEDS_REVIEW and (detail or '').startswith(NEEDS_ANSWER)]
+
     def close(self):
         self.connection.close()
 
@@ -375,6 +395,68 @@ class RunSummary:
         self.counts[status] = self.counts.get(status, 0) + 1
 
 
+class PendingQuestions:
+    """Questions nothing could answer, saved to a JSON file the moment a job asks them, so you can answer them
+    after the run (or later with the `answers` command) even if the run stops early."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._items: List[Dict[str, Any]] = []
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                loaded = []
+            self._items = [item for item in loaded if isinstance(item, dict) and isinstance(item.get('question'), str)
+                           and item['question'].strip()] if isinstance(loaded, list) else []
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def questions(self) -> List[Dict[str, Any]]:
+        return [dict(item) for item in self._items]
+
+    def add(self, questions: List[easy_apply.Question], job: str = '') -> None:
+        for question in questions:
+            item = next((item for item in self._items if item['question'] == question.label), None)
+            if item is None:
+                item = {'question': question.label, 'options': [], 'jobs': [],
+                        'first_seen': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+                self._items.append(item)
+            item['options'] = list(question.options) or list(item.get('options') or [])
+            if job and job not in item.setdefault('jobs', []):
+                item['jobs'].append(job)
+        if questions:
+            self.save()
+
+    def remove(self, question: str) -> None:
+        self._items = [item for item in self._items if item['question'] != question]
+        self.save()
+
+    def job_urls(self) -> set:
+        """Links of the jobs that still wait for at least one of these questions."""
+        return {match.group(0) for item in self._items for job in item.get('jobs') or []
+                for match in [JOB_LINK.search(job)] if match}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(self.path.name + '.tmp')
+        temporary.write_text(json.dumps(self._items, indent=2, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(self.path)
+
+
+def answered_jobs(tracker: ApplicationTracker, pending: PendingQuestions) -> List[JobCard]:
+    """The held jobs none of whose questions still wait for an answer, ready to be applied to again."""
+    waiting = pending.job_urls()
+    cards = []
+    for url, label in tracker.waiting_for_answers():
+        match = JOB_LINK.fullmatch(url)
+        if match and url not in waiting:
+            title, _, company = label.rpartition(' @ ')
+            cards.append(JobCard(match.group(1), title or label, company if title else '', ''))
+    return cards
+
+
 def load_profile(preferences: JobPreferences) -> Optional[ResumeProfile]:
     """Read the resume into a profile. Contact details in the preferences win over the resume's."""
     if not preferences.resume:
@@ -436,10 +518,14 @@ async def search_and_apply(page: Page, preferences: JobPreferences, tracker: App
                            say: Callable[[str], None] = _say,
                            profile: Optional[ResumeProfile] = None,
                            tailor: Optional[tailoring.ResumeTailor] = None,
-                           sizes: Optional[company_size.CompanySizes] = None) -> RunSummary:
+                           sizes: Optional[company_size.CompanySizes] = None,
+                           pending: Optional[PendingQuestions] = None,
+                           cards: Optional[List[JobCard]] = None) -> RunSummary:
     """Work through matching jobs. `max_applications` counts submissions, not attempts.
 
     `sizes` keeps the associated-member counts read for the company size limits, so each company is read once.
+    `pending` collects, as the run goes, the questions you have no answer for yet.
+    `cards` applies to just these jobs instead of searching, for example the ones held until you answered questions.
     """
     summary = RunSummary()
     applicant = easy_apply.Applicant(
@@ -448,7 +534,11 @@ async def search_and_apply(page: Page, preferences: JobPreferences, tracker: App
     )
     examined = failures = submitted = 0
 
-    async for card in find_jobs(page, preferences):
+    async def given() -> AsyncIterator[JobCard]:
+        for card in cards or []:
+            yield card
+
+    async for card in (given() if cards is not None else find_jobs(page, preferences)):
         if tracker.should_skip(card.url, mode, retry):
             continue
         if examined >= MAX_JOBS_PER_RUN:
@@ -463,7 +553,8 @@ async def search_and_apply(page: Page, preferences: JobPreferences, tracker: App
             continue
 
         description = ''
-        -(await _fetch(page, GUEST_DETAIL.format(card.job_id)))
+        if preferences.roles or tailor:
+            description = parse_description(await _fetch(page, GUEST_DETAIL.format(card.job_id)))
         if preferences.roles and description and not skill_hits(f'{card.title} {description}', preferences.roles):
             tracker.record(card.url, card.label, easy_apply.SKIPPED, 'None of your skills appear in the job text.')
             summary.count(easy_apply.SKIPPED)
@@ -518,6 +609,8 @@ async def search_and_apply(page: Page, preferences: JobPreferences, tracker: App
         tracker.record(card.url, card.label, result.status, ' | '.join(notes))
         summary.count(result.status)
         summary.unanswered.extend(question for question in result.unanswered if question not in summary.unanswered)
+        if pending is not None and result.questions:
+            pending.add(result.questions, f'{card.label} | {card.url}')
         shown = 'Ready (NOT submitted: dry run)' if result.status == easy_apply.READY else result.status
         say(f'{shown:<20} {card.label} | {card.location} | {card.url}'
             + ''.join(f'\n{"":<20} {note}' for note in notes))
@@ -607,6 +700,72 @@ def collect_preferences() -> JobPreferences:
         preferences.answers[phrase] = input('Answer: ').strip()
 
 
+def _settled(question: Dict[str, Any], answers: Dict[str, str]) -> bool:
+    """True when a saved answer now fits the question, so it no longer needs asking."""
+    saved = easy_apply.match_answer(question['question'], answers)
+    return saved is not None and easy_apply.fits(saved, question.get('options') or []) and plausible(
+        question['question'], saved)
+
+
+def answer_pending(preferences_path: Path, pending: PendingQuestions,
+                   ask: Optional[Callable[[str], str]] = None, say: Callable[[str], None] = _say,
+                   sending: bool = False) -> int:
+    """Ask for each question a run could not answer and save the replies under "answers". Returns how many were saved.
+
+    The preferences are read again from the file, so options given for one run only are never written to it.
+    `sending` says the jobs that asked them are applied to again straight after, instead of how to do it later.
+    """
+    ask = ask or input
+    preferences = JobPreferences(**json.loads(preferences_path.read_text(encoding='utf-8')))
+    for question in pending.questions():
+        if _settled(question, preferences.answers):
+            pending.remove(question['question'])
+    waiting = pending.questions()
+    if not waiting:
+        say('No form questions are waiting for your answer.')
+        return 0
+    say(f'\n{len(waiting)} form question(s) had no answer during the run. Type each answer, press Enter to keep it '
+        f'for later, or type q to stop. Answers are saved to {preferences_path}.')
+    answered = 0
+    for number, question in enumerate(waiting, 1):
+        label, options = question['question'], question.get('options') or []
+        say(f'\n[{number}/{len(waiting)}] {label}')
+        if options:
+            say('  Options: ' + ', '.join(options))
+        jobs = question.get('jobs') or []
+        if jobs:
+            say('  Asked by: ' + '; '.join(jobs[:3]) + (f' and {len(jobs) - 3} more' if len(jobs) > 3 else ''))
+        while True:
+            reply = ask('  Answer: ').strip()
+            if not reply or reply.casefold() == 'q':
+                break
+            index = easy_apply.choose_option(reply, options) if options else None
+            if options and index is None:
+                say('  That is not one of the options. Type one of them, or press Enter to skip.')
+                continue
+            reply = options[index] if index is not None else reply
+            if not plausible(label, reply):
+                say('  That looks like the wrong unit for this question (lakhs vs rupees, or days vs months). '
+                    'Try again, or press Enter to skip.')
+                continue
+            break
+        if reply.casefold() == 'q':
+            break
+        if not reply:
+            continue
+        preferences.answers[label] = reply
+        save_preferences(preferences, preferences_path)
+        pending.remove(label)
+        answered += 1
+    if answered and not sending:
+        say(f'\nSaved {answered} answer(s). Apply again to the jobs that asked them with: '
+            'python -m linkedin_scraper.job_search answers --apply')
+    if len(pending):
+        say(f'{len(pending)} question(s) still wait in {pending.path}. Answer them any time with: '
+            'python -m linkedin_scraper.job_search answers --apply')
+    return answered
+
+
 async def _sign_in(browser: BrowserManager, args) -> Page:
     page = browser.page
     if args.session.exists():
@@ -627,7 +786,8 @@ async def _sign_in(browser: BrowserManager, args) -> Page:
     return page
 
 
-def _report(summary: RunSummary, mode: str) -> None:
+def _report(summary: RunSummary, mode: str, pending: Optional[PendingQuestions] = None,
+            resume_mode: Optional[str] = None) -> None:
     if not summary.counts:
         _say('No new matching jobs. Try other designations or locations, or run with --retry.')
     else:
@@ -641,18 +801,31 @@ def _report(summary: RunSummary, mode: str) -> None:
              'with --retry:')
         for question in summary.unanswered:
             _say(f'  - {question}')
+        if pending is not None and len(pending):
+            _say(f'They are saved in {pending.path}. You will be asked for them now when running in a terminal, and '
+                 'the jobs applied to again with your answers; or any time later with: '
+                 'python -m linkedin_scraper.job_search answers --apply')
     if mode == SEARCH:
         _say('\nNothing was submitted. Add --dry-run to test the forms, or --apply to submit.')
     elif mode == DRY_RUN:
         ready = summary.counts.get(easy_apply.READY, 0)
         _say(f'\nDRY RUN: {ready} form(s) are complete but NOTHING WAS SUBMITTED. This mode never clicks Submit.')
-        _say('To send them for real run: python -m linkedin_scraper.job_search search --apply')
+        resume_option = f' --resume-mode {resume_mode}' if resume_mode else ''
+        _say(f'To send them for real run: python -m linkedin_scraper.job_search search --apply{resume_option}')
+
+
+def _llm_tailor(args) -> Optional[llm_tailor.LlmTailor]:
+    """The AI tailor when an LLM key is set in .env and --no-llm-tailor was not given."""
+    if getattr(args, 'no_llm_tailor', False):
+        return None
+    client = LLMClient.from_env()
+    return llm_tailor.LlmTailor(client) if client else None
 
 
 async def _open_tailor(stack: AsyncExitStack, preferences: JobPreferences, args,
                        mode: str) -> Optional[tailoring.ResumeTailor]:
     """A resume tailor, or None when this run does not apply, tailoring is off, or there is no master resume."""
-    if mode == SEARCH or not preferences.tailor_resume or args.no_tailor:
+    if mode == SEARCH or not preferences.tailor_resume:
         return None
     master_path = args.preferences.with_name(MASTER_RESUME)
     if not master_path.is_file():
@@ -662,13 +835,22 @@ async def _open_tailor(stack: AsyncExitStack, preferences: JobPreferences, args,
     master = tailoring.read_master(master_path)
     renderer = await stack.enter_async_context(tailoring.PdfRenderer())
     folder = master_path.with_name(TAILORED_RESUMES)
-    _say(f'Your resume will be reordered for each job from {master_path} (nothing is added to it).')
+    llm = _llm_tailor(args)
+    if llm:
+        _say(f'Your resume will be tailored to each job by AI ({llm.client.model} via {llm.client.provider}) from '
+             f'{master_path}: wording follows the job and related skills may be added; nothing is invented. If that '
+             'fails it is only reordered.')
+    else:
+        _say(f'Your resume will be reordered for each job from {master_path} (nothing is added to it).')
     _say(f"Each copy keeps your resume's file name and is saved in {folder / '<company>' / '<job id>'}")
-    return tailoring.ResumeTailor(master, renderer, folder, Path(preferences.resume).name)
+    return tailoring.ResumeTailor(master, renderer, folder, Path(preferences.resume).name, llm)
 
 
 async def run(preferences: JobPreferences, args, tracker: ApplicationTracker, mode: str,
-              profile: Optional[ResumeProfile] = None) -> None:
+              profile: Optional[ResumeProfile] = None, cards: Optional[List[JobCard]] = None,
+              follow_up: bool = False) -> None:
+    """Search and apply, or with `cards` apply to just those jobs. With `follow_up`, once that is done the questions
+    nothing could answer are asked, and every job they held is applied to again with your answers."""
     if preferences.posted_within_days:
         days = preferences.posted_within_days
         _say(f'Only jobs posted in the last {days} day{"" if days == 1 else "s"} are considered.')
@@ -683,9 +865,33 @@ async def run(preferences: JobPreferences, args, tracker: ApplicationTracker, mo
         tailor = await _open_tailor(stack, preferences, args, mode)
         browser = await stack.enter_async_context(BrowserManager(headless=args.headless, viewport=VIEWPORT))
         page = await _sign_in(browser, args)
-        summary = await search_and_apply(page, preferences, tracker, mode, args.retry, profile=profile, tailor=tailor,
-                                         sizes=sizes)
-    _report(summary, mode)
+        pending = PendingQuestions(args.preferences.with_name(PENDING_QUESTIONS))
+        if cards is None:
+            summary = await search_and_apply(page, preferences, tracker, mode, args.retry, profile=profile,
+                                             tailor=tailor, sizes=sizes, pending=pending)
+            _report(summary, mode, pending, args.resume_mode)
+            if summary.counts.get(easy_apply.UNCERTAIN):
+                return  # never send more until you have checked LinkedIn
+        while cards is None or cards:
+            if cards is None:
+                if not (follow_up and len(pending)):
+                    break
+                if not answer_pending(args.preferences, pending, sending=True):
+                    break
+                cards = answered_jobs(tracker, pending)
+                if not cards:
+                    break
+            # The answers were saved to the file; this run's own options (cap, days, resume mode) stay as they are.
+            saved = json.loads(args.preferences.read_text(encoding='utf-8'))
+            preferences.answers = dict(saved.get('answers') or {})
+            _say(f'\nApplying again to {len(cards)} job(s) with your answers'
+                 + (' (DRY RUN: nothing is submitted)' if mode == DRY_RUN else '') + ':')
+            summary = await search_and_apply(page, preferences, tracker, mode, retry=True, profile=profile,
+                                             tailor=tailor, sizes=sizes, pending=pending, cards=cards)
+            _report(summary, mode, pending, args.resume_mode)
+            if summary.counts.get(easy_apply.UNCERTAIN):
+                return
+            cards = None
 
 
 async def look_up_company_sizes(session: Path, targets, sizes: company_size.CompanySizes, limit: int,
@@ -721,13 +927,15 @@ async def preview_tailor(args) -> None:
             raise ValueError('That job page could not be read.')
         title, company = tailoring.parse_job_header(markup)
         made = await tailoring.ResumeTailor(master, renderer, master_path.with_name(TAILORED_RESUMES),
-                                            _saved_resume_name(args.preferences)).for_job(
+                                            _saved_resume_name(args.preferences), _llm_tailor(args)).for_job(
             job.group(0), company, description)
     _say(f'{title or "Job"} @ {company or "?"}')
     if made is None:
         _say('Nothing in your resume matches this job text, so your own resume would be sent as it is.')
     else:
         _say(made.note)
+        for line in made.details:
+            _say(line)
         _say(f'Open it to check what would be sent: {made.path}')
 
 
@@ -753,7 +961,8 @@ def _members(value: str) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Search LinkedIn jobs and apply with Easy Apply.')
-    parser.add_argument('command', choices=['setup', 'search', 'status', 'report', 'profile', 'facts', 'tailor'],
+    parser.add_argument('command', choices=['setup', 'search', 'status', 'report', 'profile', 'facts', 'tailor',
+                                            'answers'],
                         nargs='?', default='search')
     parser.add_argument('job', nargs='?', help='Job link or number, for the tailor command.')
     parser.add_argument('--preferences', type=Path, default=Path('job_data/preferences.json'))
@@ -773,7 +982,13 @@ def main(argv=None) -> int:
                         help='Apply only where the company has at most N associated members on LinkedIn '
                              '(default: from preferences). Jobs whose company shows no count are kept.')
     parser.add_argument('--retry', action='store_true', help='Revisit jobs that earlier needed review or were skipped.')
-    parser.add_argument('--no-tailor', action='store_true', help='Send your resume as it is, without tailoring it to each job.')
+    resume_mode = parser.add_mutually_exclusive_group()
+    resume_mode.add_argument('--resume-mode', choices=('original', 'tailored'),
+                             help='Resume to use for apply or dry-run (default: saved tailor_resume preference).')
+    resume_mode.add_argument('--no-tailor', dest='resume_mode', action='store_const', const='original',
+                             help='Alias for --resume-mode original.')
+    parser.add_argument('--no-llm-tailor', action='store_true',
+                        help='Only reorder the resume for each job; do not let the AI reword it.')
     parser.add_argument('--non-interactive', action='store_true',
                         help='Fail instead of prompting for setup or a LinkedIn login (for scheduled runs).')
     parser.add_argument('--headless', action='store_true')
@@ -785,6 +1000,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     mode = APPLY if args.apply else DRY_RUN if args.dry_run else SEARCH
     tracker = None
+    cards = None  # with `answers --apply` or `--dry-run`: the held jobs to apply to again instead of searching
     try:
         if args.command == 'status':
             tracker = ApplicationTracker(args.tracker)
@@ -825,6 +1041,20 @@ def main(argv=None) -> int:
         if args.command == 'tailor':
             asyncio.run(preview_tailor(args))
             return 0
+        if args.command == 'answers':
+            if args.non_interactive:
+                raise ValueError('Run the answers command in a terminal.')
+            if not args.preferences.exists():
+                raise ValueError('Run setup first to save your preferences.')
+            pending = PendingQuestions(args.preferences.with_name(PENDING_QUESTIONS))
+            answer_pending(args.preferences, pending, sending=mode != SEARCH)
+            if mode == SEARCH:
+                return 0
+            tracker = ApplicationTracker(args.tracker)
+            cards = answered_jobs(tracker, pending)
+            if not cards:
+                _say('No held job has all its questions answered yet, so nothing was applied to.')
+                return 0
         if args.command == 'setup' or not args.preferences.exists():
             if args.non_interactive:
                 raise ValueError('Run setup interactively first to save your preferences.')
@@ -872,8 +1102,12 @@ def main(argv=None) -> int:
             _say('\nForms are answered from this. To correct it, set "experience_years" or add skills you really have '
                  'to "extra_skills" in the preferences file.')
             return 0
-        tracker = ApplicationTracker(args.tracker)
-        asyncio.run(run(preferences, args, tracker, mode, profile))
+        if mode != SEARCH and args.resume_mode is not None:
+            preferences.tailor_resume = args.resume_mode == 'tailored'
+        tracker = tracker or ApplicationTracker(args.tracker)
+        # The run itself never waits for you; the questions it collected are asked only once it has finished.
+        follow_up = mode != SEARCH and not args.non_interactive and sys.stdin.isatty()
+        asyncio.run(run(preferences, args, tracker, mode, profile, cards=cards, follow_up=follow_up))
         return 0
     except KeyboardInterrupt:
         _say('Interrupted. Progress so far is saved in the tracker.')

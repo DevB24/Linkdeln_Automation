@@ -12,6 +12,13 @@ from linkedin_scraper.callbacks import SilentCallback
 SESSION_FILE = Path(__file__).parent.parent / "linkedin_session.json"
 
 
+@pytest.fixture(autouse=True)
+def no_real_llm_for_resume_tailoring(monkeypatch):
+    """The .env may hold a real LLM key; tests that need the AI tailor give it a fake client."""
+    from linkedin_scraper import job_search
+    monkeypatch.setattr(job_search, "_llm_tailor", lambda args: None)
+
+
 @pytest.fixture(scope="session")
 def event_loop():
     """Create an instance of the default event loop for the test session."""

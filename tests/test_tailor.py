@@ -1,12 +1,16 @@
+import json
 import re
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from pypdf import PdfReader
 
 from linkedin_scraper import tailor as T
+from linkedin_scraper.sourcing import llm as llm_module
 
 MASTER = '''# Asha Verma
 asha@example.com | 9876543210 | https://www.linkedin.com/in/asha/ | not a link
@@ -280,3 +284,129 @@ async def test_a_real_pdf_has_selectable_text_in_the_tailored_order(master, tmp_
     assert 'Senior ML Engineer – Acme Corp' in text and 'Apr 2024 – Present | Pune' in text.replace('\n', ' ')
     for lacking in ('Docker', 'Kubernetes', 'Terraform'):
         assert lacking not in text
+
+CV_JOB = ('We need a Computer Vision engineer for object detection and OCR on documents, using PyTorch. '
+          'Docker and Kubernetes are a plus.')
+
+PLAN = {
+    'requirements': [{'requirement': 'Computer Vision', 'match': 'adjacent', 'evidence': ['s1.b0.u2']},
+                     {'requirement': 'OCR', 'match': 'direct', 'evidence': ['s4.b0.u0']},
+                     {'requirement': 'Kubernetes', 'match': 'gap', 'evidence': []}],
+    'summary': [{'id': 's0.b0.l0', 'text': 'Machine Learning Engineer who builds LLM, NLP and Computer Vision systems.'}],
+    'bullets': [
+        # related to OCR in the same role: kept
+        {'id': 's1.b0.u2', 'text': 'Trained PyTorch Computer Vision models for OCR.',
+         'added': [{'term': 'Computer Vision', 'anchor': 'OCR'}]},
+        # the number changed: not used
+        {'id': 's1.b0.u0', 'text': 'Managed a team of 12 engineers and ran sprint planning.', 'added': []},
+        # OCR is not in this role: not used
+        {'id': 's1.b1.u0', 'text': 'Wrote SQL reports for finance with object detection.',
+         'added': [{'term': 'object detection', 'anchor': 'OCR'}]},
+        # names Docker without declaring it: not used
+        {'id': 's4.b0.u0', 'text': 'Built an OCR pipeline with Tesseract and Docker.', 'added': []},
+    ],
+    'bullet_order': [{'id': 's1.b0', 'items': ['s1.b0.u2', 's1.b0.u1', 's1.b0.u0']},
+                     {'id': 's1.b1', 'items': ['s1.b1.u0']}],  # the 2nd is incomplete
+    'project_order': [{'id': 's4', 'items': ['s4.b1', 's4.b0']}],
+    'skills': [{'id': 's3.b0.l2', 'items': ['PyTorch/Keras', 'Computer Vision', 'Kubernetes', 'Machine Learning']}],
+    'key_skills': ['PyTorch/Keras', 'Computer Vision', 'Kubernetes'],
+}
+
+
+@pytest.mark.unit
+def test_ai_changes_are_kept_only_when_they_add_related_skills_and_keep_every_fact(master):
+    from linkedin_scraper import llm_tailor as L
+    made = L.apply_plan(master, CV_JOB, L.TailoringPlan.model_validate(PLAN))
+    result = made.tailored.master
+    acme, beta = result.sections[1].blocks
+    assert acme.bullets[0] == 'Trained PyTorch Computer Vision models for OCR.'
+    assert 'Managed a team of 6 engineers and ran sprint planning.' in acme.bullets
+    assert beta.bullets == master.sections[1].blocks[1].bullets
+    assert headings(result, 'projects') == ['Support Chatbot', 'Invoice Reader']
+    assert result.sections[4].blocks[1].bullets[0] == 'Built an OCR pipeline with Tesseract.'
+    assert result.sections[0].blocks[0].lines[0].endswith('NLP and Computer Vision systems.')
+    skills = result.sections[3].blocks[0].lines[2]
+    assert skills.startswith('Skills: PyTorch/Keras, Computer Vision, Machine Learning, NLP')  # nothing dropped
+    assert 'Kubernetes' not in skills and 'AWS' in skills
+    assert made.tailored.key_skills == ['PyTorch/Keras', 'Computer Vision']
+    assert made.added == [('Computer Vision', 'OCR')]
+    assert {where for where, _ in made.kept} == {'s1.b0.u0', 's1.b1.u0', 's4.b0.u0', 's3.b0.l2'}
+    assert made.coverage['gap'] == 1 and 'Kubernetes' in made.gaps
+    assert 'related skills added: Computer Vision (from OCR)' in made.note() and 'covers 2/3' in made.note()
+    for section, original in zip(result.sections, master.sections):  # headings, companies and dates are untouched
+        assert sorted(b.heading for b in section.blocks) == sorted(b.heading for b in original.blocks)
+    L.check_faithful(master, result)
+
+
+@pytest.mark.unit
+def test_an_ai_resume_that_moves_roles_is_refused(master):
+    from linkedin_scraper import llm_tailor as L
+    moved = replace(master, sections=[replace(master.sections[1], blocks=master.sections[1].blocks[::-1])
+                                      if i == 1 else s for i, s in enumerate(master.sections)])
+    with pytest.raises(T.TailorError, match='roles or projects'):
+        L.check_faithful(master, moved)
+
+
+@pytest.fixture
+def mock_tailoring_api(monkeypatch):
+    def stub(reply, *statuses):
+        requests = []
+        codes = iter(statuses)
+
+        def fake_post(url, headers, json, timeout):
+            requests.append(deepcopy(json))
+            return Mock(status_code=next(codes), text='test response',
+                        **{'json.return_value': {'choices': [{'message': {'content': reply}}]}})
+
+        monkeypatch.setattr(llm_module.requests, 'post', fake_post)
+        return requests
+
+    return stub
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('statuses', [(200,), (400, 200)])
+async def test_the_ai_resume_uses_the_generated_schema_and_is_rendered(master, tmp_path, mock_tailoring_api, statuses):
+    from linkedin_scraper import llm_tailor as L
+
+    sent = mock_tailoring_api(json.dumps(PLAN), *statuses)
+    renderer = FakeRenderer()
+    llm = L.LlmTailor(llm_module.LLMClient.openai('test-key'))
+    made = await T.ResumeTailor(master, renderer, tmp_path, llm=llm).for_job('9', 'Acme', CV_JOB)
+    assert made is not None
+    assert made.note.startswith('Resume tailored by AI to this job') and made.details
+    assert 'Trained PyTorch Computer Vision models for OCR.' in renderer.rendered[0]
+    user_message = sent[0]['messages'][1]['content']
+    assert '"id": "s1.b0.u2"' in user_message and CV_JOB in user_message
+
+    schema = L.TailoringPlan.model_json_schema()
+    assert sent[0]['response_format'] == {
+        'type': 'json_schema', 'json_schema': {'name': 'TailoringPlan', 'strict': True, 'schema': schema},
+    }
+    for obj in [schema, *schema['$defs'].values()]:
+        assert obj['additionalProperties'] is False
+        assert set(obj['required']) == set(obj['properties'])
+    assert len(sent) == len(statuses)
+    if len(statuses) == 2:
+        assert 'response_format' not in sent[1]
+        assert json.dumps(schema) in sent[1]['messages'][0]['content']
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(('reply', 'status', 'reason'), [
+    ({**PLAN, 'bullets': [{'id': 's1.b0.u2', 'text': 42, 'added': []}]}, 200,
+     'The AI reply did not match the tailoring schema'),
+    ({**PLAN, 'bullet_order': {'s1.b0': ['s1.b0.u2']}}, 200, 'The AI reply did not match the tailoring schema'),
+    (PLAN, 500, 'AI tailoring failed: OpenAI returned HTTP 500'),
+])
+async def test_an_invalid_ai_reply_falls_back_to_keyword_reordering(master, tmp_path, mock_tailoring_api,
+                                                                   reply, status, reason):
+    from linkedin_scraper import llm_tailor as L
+
+    mock_tailoring_api(json.dumps(reply), status)
+    renderer = FakeRenderer()
+    llm = L.LlmTailor(llm_module.LLMClient.openai('test-key'))
+    made = await T.ResumeTailor(master, renderer, tmp_path, llm=llm).for_job('9', 'Acme', JOB)
+    assert made is not None
+    assert made.note.startswith(reason) and 'Reordered instead.' in made.note
+    assert renderer.rendered == [T.to_html(T.tailor(master, JOB))]

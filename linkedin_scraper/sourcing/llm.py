@@ -78,7 +78,8 @@ class LLMClient:
             return {"Content-Type": "application/json", "api-key": self._api_key}
         return {"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"}
 
-    def chat(self, system: str, user: str, json_mode: bool = False) -> str:
+    def chat(self, system: str, user: str, json_mode: bool = False, reasoning_effort: Optional[str] = None,
+             *, response_schema: Optional[Dict[str, Any]] = None) -> str:
         """Send one system + user message and return the reply text."""
         # No temperature: GPT-5 reasoning deployments only accept the default.
         payload: Dict[str, Any] = {
@@ -88,13 +89,27 @@ class LLMClient:
                 {"role": "user", "content": user},
             ],
         }
-        if json_mode:
+        if response_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": response_schema["title"], "schema": response_schema, "strict": True},
+            }
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         try:
             response = requests.post(self.url, headers=self._headers(), json=payload, timeout=self.timeout)
-            if response.status_code == 400 and json_mode:
-                # Some models/API versions reject response_format; retry without it.
-                payload.pop("response_format")
+            if response.status_code == 400 and (response_schema is not None or json_mode or reasoning_effort):
+                # Some models/API versions reject response_format or reasoning_effort; retry without them.
+                payload.pop("response_format", None)
+                payload.pop("reasoning_effort", None)
+                if response_schema is not None:
+                    logger.info("%s rejected structured-output options; retrying with the schema in the prompt.",
+                                self.provider)
+                    payload["messages"][0]["content"] = (
+                        f"{system}\nReturn only a JSON object matching this schema:\n{json.dumps(response_schema)}"
+                    )
                 response = requests.post(self.url, headers=self._headers(), json=payload, timeout=self.timeout)
             if response.status_code >= 400:
                 raise LLMError(f"{self.provider} returned HTTP {response.status_code}: {response.text[:300]}")
@@ -102,9 +117,9 @@ class LLMClient:
         except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as e:
             raise LLMError(f"LLM request failed: {e}") from e
 
-    def chat_json(self, system: str, user: str) -> Dict[str, Any]:
+    def chat_json(self, system: str, user: str, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         """Like chat(), but parses the reply as a JSON object."""
-        return parse_json_object(self.chat(system, user, json_mode=True))
+        return parse_json_object(self.chat(system, user, json_mode=True, reasoning_effort=reasoning_effort))
 
 
 def parse_json_object(text: str) -> Dict[str, Any]:

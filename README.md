@@ -107,6 +107,20 @@ playwright install chromium
 
 ## Quick Start
 
+### Choose a resume for Easy Apply
+
+```powershell
+python -m linkedin_scraper.job_search search --dry-run --resume-mode original
+python -m linkedin_scraper.job_search search --dry-run --resume-mode tailored
+```
+
+`original` uses the PDF or DOCX saved as `"resume"` in `job_data/preferences.json`. `tailored` generates a PDF for
+each job from `job_data/resume_master.md`, using the original if the master is missing or nothing matches.
+Replace `--dry-run` with `--apply` to submit applications.
+
+This choice applies only to the current run. Without `--resume-mode`, the saved `"tailor_resume"` preference applies.
+`--no-tailor` still works as an alias for `--resume-mode original`.
+
 ### Basic Usage
 
 ```python

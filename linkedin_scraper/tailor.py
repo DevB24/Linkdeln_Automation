@@ -19,6 +19,9 @@ For each job the resume is reordered, never rewritten: the skills and bullets th
 first and a "Key skills for this role" line repeats skills you already list. Skills the job asks for that the master
 does not show are reported and never added. A check proves nothing was added or dropped before the PDF is made.
 The PDF keeps your own resume's file name and is saved as <resumes folder>/<company>/<job id>/<file name>.pdf.
+
+When an LLM key is set in .env, llm_tailor.py is used instead: it may reword lines in the job's terms and add skills
+closely related to ones a role or project already shows, with every change checked; this reordering is the fallback.
 """
 
 import html
@@ -99,6 +102,7 @@ class Tailored:
 class JobResume:
     path: Path
     note: str
+    details: List[str] = field(default_factory=list)  # each change the AI made, for the tailor command to show
 
 
 def parse_master(text: str) -> Master:
@@ -451,18 +455,31 @@ class PdfRenderer:
 
 
 class ResumeTailor:
-    def __init__(self, master: Master, renderer: PdfRenderer, folder: Path, filename: str = ''):
-        """`filename` is your own resume's file name, which the tailored copies keep (as a PDF)."""
-        self.master, self.renderer, self.folder = master, renderer, Path(folder)
+    def __init__(self, master: Master, renderer: PdfRenderer, folder: Path, filename: str = '', llm=None):
+        """`filename` is your own resume's file name, which the tailored copies keep (as a PDF).
+
+        `llm` (an llm_tailor.LlmTailor) rewords the resume for each job; without it, or when it fails, the resume is
+        only reordered.
+        """
+        self.master, self.renderer, self.folder, self.llm = master, renderer, Path(folder), llm
         stem = Path(filename).stem if filename else ''
         self.filename = f'{stem}.pdf' if stem else default_filename(master.name)
 
     async def for_job(self, job_id: str, company: str, job_text: str) -> Optional[JobResume]:
         """The resume for one job, or None when nothing in it matches the job text."""
-        tailored = tailor(self.master, job_text)
-        if not tailored.emphasised:
-            return None
-        check_lossless(self.master, tailored)
+        made, fallback = None, ''
+        if self.llm is not None:
+            try:
+                made = await self.llm.tailor(self.master, job_text)
+            except TailorError as error:
+                fallback = f'{error} Reordered instead. '
+        if made is not None:
+            tailored = made.tailored
+        else:
+            tailored = tailor(self.master, job_text)
+            if not tailored.emphasised:
+                return None
+            check_lossless(self.master, tailored)
         path = resume_path(self.folder, company, job_id, self.filename)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -472,7 +489,9 @@ class ResumeTailor:
         if not 0 < path.stat().st_size <= MAX_PDF_BYTES:
             raise TailorError('The PDF came out empty or too large for LinkedIn.')
         shown = f'{self.folder.name}/{path.relative_to(self.folder).as_posix()}'
-        note = f'Resume tailored to this job ({shown}); emphasised: {", ".join(tailored.emphasised[:8])}'
+        if made is not None:
+            return JobResume(path, f'Resume tailored by AI to this job ({shown}); {made.note()}', made.details())
+        note = f'{fallback}Resume tailored to this job ({shown}); emphasised: {", ".join(tailored.emphasised[:8])}'
         if tailored.missing:
             note += f'; asked for but not on your resume, so left out: {", ".join(tailored.missing[:8])}'
         return JobResume(path, note)

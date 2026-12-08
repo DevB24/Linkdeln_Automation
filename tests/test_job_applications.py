@@ -1,3 +1,4 @@
+import json
 from contextlib import AsyncExitStack
 from datetime import date, timedelta
 from pathlib import Path
@@ -366,6 +367,76 @@ async def test_unanswered_questions_are_reported_once(run):
 
 
 @pytest.mark.unit
+async def test_unanswered_questions_are_saved_as_each_job_asks_them(run, tmp_path):
+    Q = easy_apply.Question
+    pending = job_search.PendingQuestions(tmp_path / 'pending_questions.json')
+    outcomes = [R('Needs review', 'x', ['Notice period'], questions=[Q('Notice period', ['Immediate', '1 month'])]),
+                R('Needs review', 'x', ['Notice period', 'Current CTC'],
+                  questions=[Q('Notice period', ['Immediate', '1 month']), Q('Current CTC')])]
+    _, tracker, _ = await run(outcomes, jobs=2, pending=pending)
+    saved = json.loads((tmp_path / 'pending_questions.json').read_text(encoding='utf-8'))
+    assert [(item['question'], item['options'], len(item['jobs'])) for item in saved] == [
+        ('Notice period', ['Immediate', '1 month'], 2), ('Current CTC', [], 1)]
+    tracker.close()
+
+
+@pytest.mark.unit
+def test_only_held_jobs_with_every_question_answered_are_sent_again(tmp_path):
+    tracker = ApplicationTracker(tmp_path / 't.sqlite3')
+    url = 'https://www.linkedin.com/jobs/view/{}/'.format
+    tracker.record(url(1), 'ML Engineer @ Acme', 'Needs review', 'Needs your answer: Notice period | Resume note')
+    tracker.record(url(2), 'Data Scientist @ Beta', 'Needs review', 'Needs your answer: Current CTC')
+    tracker.record(url(3), 'Analyst @ Gamma', 'Needs review', 'Browser error: Target closed')
+    tracker.record(url(4), 'Engineer @ Delta', 'Applied', 'Needs your answer: Notice period')
+    pending = job_search.PendingQuestions(tmp_path / 'pending_questions.json')
+    pending.add([easy_apply.Question('Current CTC')], f'Data Scientist @ Beta | {url(2)}')
+    assert job_search.answered_jobs(tracker, pending) == [JobCard('1', 'ML Engineer', 'Acme', '')]
+    tracker.close()
+
+
+@pytest.mark.unit
+async def test_answers_given_after_a_run_send_the_jobs_they_held(monkeypatch, tmp_path):
+    preferences_path = tmp_path / 'preferences.json'
+    preferences = _prefs(tailor_resume=False)
+    preferences_path.write_text(json.dumps(job_search.asdict(preferences)), encoding='utf-8')
+    page = MagicMock()
+    page.goto = AsyncMock()
+    browser = MagicMock(__aenter__=AsyncMock(return_value=MagicMock()), __aexit__=AsyncMock(return_value=False))
+    monkeypatch.setattr(job_search, 'BrowserManager', lambda **_kwargs: browser)
+    monkeypatch.setattr(job_search, '_sign_in', AsyncMock(return_value=page))
+    monkeypatch.setattr(job_search, '_polite', AsyncMock())
+    monkeypatch.setattr(easy_apply, 'check_access', AsyncMock())
+    monkeypatch.setattr(job_search, 'job_work_type', AsyncMock(return_value=''))
+
+    async def fake_jobs(_page, _prefs):
+        for number in (1, 2):
+            yield JobCard(str(number), f'Job {number}', 'Acme', 'Pune')
+
+    sent = []
+
+    async def fake_apply(_page, applicant, reserve, dry_run=False):
+        job = page.goto.call_args[0][0]
+        sent.append((job, applicant.answers.get('Notice period')))
+        if job.endswith('/1/') and 'Notice period' not in applicant.answers:
+            return R('Needs review', 'Needs your answer: Notice period', ['Notice period'],
+                     questions=[easy_apply.Question('Notice period', ['Immediate', '1 month'])])
+        return R('Applied')
+
+    monkeypatch.setattr(job_search, 'find_jobs', fake_jobs)
+    monkeypatch.setattr(easy_apply, 'apply', fake_apply)
+    monkeypatch.setattr('builtins.input', lambda _prompt: '1 month')
+    args = SimpleNamespace(preferences=preferences_path, headless=True, retry=False, resume_mode=None,
+                           no_llm_tailor=True)
+    tracker = ApplicationTracker(tmp_path / 'run.sqlite3')
+    await job_search.run(preferences, args, tracker, APPLY, follow_up=True)
+    job = 'https://www.linkedin.com/jobs/view/{}/'.format
+    assert sent == [(job(1), None), (job(2), None), (job(1), '1 month')]  # only the held job, with your answer
+    assert tracker.status(job(1)) == 'Applied'
+    assert len(job_search.PendingQuestions(tmp_path / 'pending_questions.json')) == 0
+    tracker.close()
+
+
+@pytest.mark.unit
 async def test_jobs_of_a_work_type_you_did_not_choose_are_skipped_before_the_form(run, monkeypatch):
     types = iter(['hybrid', 'remote', '', 'onsite'])
     monkeypatch.setattr(job_search, 'job_work_type', AsyncMock(side_effect=lambda _page: next(types)))
@@ -577,12 +648,10 @@ class FakePdf:
 @pytest.mark.unit
 async def test_the_tailor_opens_only_for_runs_that_apply_and_only_with_a_master_resume(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(tailoring, 'PdfRenderer', FakePdf)
-    args = SimpleNamespace(preferences=tmp_path / 'preferences.json', no_tailor=False)
+    args = SimpleNamespace(preferences=tmp_path / 'preferences.json')
     async with AsyncExitStack() as stack:
         assert await job_search._open_tailor(stack, _prefs(), args, SEARCH) is None
         assert await job_search._open_tailor(stack, _prefs(tailor_resume=False), args, APPLY) is None
-        off = SimpleNamespace(preferences=args.preferences, no_tailor=True)
-        assert await job_search._open_tailor(stack, _prefs(), off, APPLY) is None
         assert capsys.readouterr().out == ''  # these are choices, so nothing is said
         assert await job_search._open_tailor(stack, _prefs(), args, DRY_RUN) is None
         assert 'will be sent as it is' in capsys.readouterr().out  # no master: the reason is given
